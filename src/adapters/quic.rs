@@ -1,0 +1,930 @@
+/// [CONFIG] Event-driven QUIC adapter
+///
+/// This is the modernized version of QUIC adapter, supporting:
+/// - Bidirectional stream multiplexing
+/// - Event-driven architecture
+/// - Read-write separation
+/// - Asynchronous queues
+use async_trait::async_trait;
+use quinn::{
+    ClientConfig, ClosedStream, ConnectError, Connection as QuinnConnection, ConnectionError,
+    Endpoint, ReadError, ReadToEndError, ServerConfig, WriteError,
+};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
+    DigitallySignedStruct, SignatureScheme,
+};
+use std::{convert::TryInto, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::{
+    command::ConnectionInfo,
+    error::TransportError,
+    event::TransportEvent,
+    packet::Packet,
+    connection::Connection,
+    protocol::{AdapterStats, QuicClientConfig, QuicServerConfig},
+    transport::memory_pool::{shared_memory_pool, BufferSize},
+    SessionId,
+};
+
+/// Bound send queue to prevent unbounded memory growth under slow links.
+const SEND_QUEUE_CAPACITY: usize = 8192;
+
+#[derive(Debug, thiserror::Error)]
+pub enum QuicError {
+    #[error("Quinn connection error: {0}")]
+    Connect(#[from] ConnectError),
+
+    #[error("Quinn connection error: {0}")]
+    Connection(#[from] ConnectionError),
+
+    #[error("Quinn read error: {0}")]
+    Read(#[from] ReadError),
+
+    #[error("Quinn write error: {0}")]
+    Write(#[from] WriteError),
+
+    #[error("Quinn stream closed: {0}")]
+    ClosedStream(#[from] ClosedStream),
+
+    #[error("Quinn read to end error: {0}")]
+    ReadToEnd(#[from] ReadToEndError),
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("TLS error: {0}")]
+    Tls(#[from] rustls::Error),
+
+    #[error("Connection closed")]
+    ConnectionClosed,
+
+    #[error("Configuration error: {0}")]
+    Config(String),
+
+    #[error("Serialization error: {0}")]
+    Serialization(String),
+}
+
+impl From<QuicError> for TransportError {
+    fn from(error: QuicError) -> Self {
+        match error {
+            QuicError::Connect(e) => {
+                TransportError::connection_error(format!("QUIC connection failed: {}", e), true)
+            }
+            QuicError::Connection(e) => {
+                TransportError::connection_error(format!("QUIC connection error: {}", e), true)
+            }
+            QuicError::Read(e) => {
+                TransportError::connection_error(format!("QUIC read error: {}", e), false)
+            }
+            QuicError::Write(e) => {
+                TransportError::connection_error(format!("QUIC write error: {}", e), false)
+            }
+            QuicError::ClosedStream(e) => {
+                TransportError::connection_error(format!("QUIC stream closed: {}", e), false)
+            }
+            QuicError::ReadToEnd(e) => {
+                TransportError::connection_error(format!("QUIC read to end error: {}", e), false)
+            }
+            QuicError::Io(e) => {
+                TransportError::connection_error(format!("QUIC IO error: {}", e), true)
+            }
+            QuicError::Tls(e) => TransportError::config_error("quic", format!("TLS error: {}", e)),
+            QuicError::ConnectionClosed => {
+                TransportError::connection_error("QUIC connection closed", true)
+            }
+            QuicError::Config(msg) => TransportError::config_error("quic", msg),
+            QuicError::Serialization(msg) => TransportError::protocol_error("quic", msg),
+        }
+    }
+}
+
+// Custom verifier that skips server certificate verification
+#[derive(Debug)]
+struct SkipServerVerification;
+
+impl ServerCertVerifier for SkipServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+// Certificate generation function
+fn generate_self_signed_cert() -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    (
+        cert.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    )
+}
+
+/// Configure client without certificate verification (insecure for development)
+fn configure_client_insecure() -> ClientConfig {
+    let crypto = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
+        .with_no_client_auth();
+
+    let mut client_config = ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
+    ));
+
+    let mut transport_config = quinn::TransportConfig::default();
+    transport_config.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
+    client_config.transport_config(Arc::new(transport_config));
+
+    client_config
+}
+
+/// Configure client with QuicClientConfig parameters
+fn configure_client_with_config(config: &QuicClientConfig) -> Result<ClientConfig, QuicError> {
+    let crypto = if config.verify_certificate {
+        // Use certificate verification mode
+        let mut root_store = rustls::RootCertStore::empty();
+
+        if let Some(ca_cert_pem) = &config.ca_cert_pem {
+            // If custom CA certificate is provided, use it
+            let cert_bytes = ca_cert_pem.as_bytes();
+            let ca_certs = rustls_pemfile::certs(&mut std::io::Cursor::new(cert_bytes))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| QuicError::Config(format!("Failed to parse CA certificate: {}", e)))?;
+
+            for cert in ca_certs {
+                root_store.add(cert).map_err(|e| {
+                    QuicError::Config(format!("Failed to add CA certificate to store: {}", e))
+                })?;
+            }
+
+            tracing::debug!(
+                "[SECURITY] Using custom CA certificate for QUIC client certificate verification"
+            );
+        } else {
+            // Use system root certificates
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            tracing::debug!("[SECURITY] Using system root certificates for QUIC client certificate verification");
+        }
+
+        rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    } else {
+        // Do not verify certificates (insecure mode)
+        tracing::debug!(
+            "[SECURITY] QUIC client using insecure mode (skip certificate verification)"
+        );
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
+            .with_no_client_auth()
+    };
+
+    let mut client_config = ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
+            .map_err(|e| QuicError::Config(format!("QUIC client config error: {}", e)))?,
+    ));
+
+    // Configure transport parameters
+    let mut transport_config = quinn::TransportConfig::default();
+    transport_config.max_idle_timeout(Some(
+        config
+            .max_idle_timeout
+            .try_into()
+            .map_err(|e| QuicError::Config(format!("Invalid idle timeout: {}", e)))?,
+    ));
+
+    if let Some(keep_alive) = config.keep_alive_interval {
+        transport_config.keep_alive_interval(Some(keep_alive));
+    }
+
+    transport_config.initial_rtt(config.initial_rtt);
+
+    // Convert u64 to u32 for VarInt (VarInt only supports From<u32>)
+    let max_streams = config.max_concurrent_streams.min(u32::MAX as u64) as u32;
+    transport_config.max_concurrent_uni_streams(max_streams.into());
+    transport_config.max_concurrent_bidi_streams(max_streams.into());
+
+    client_config.transport_config(Arc::new(transport_config));
+
+    Ok(client_config)
+}
+
+/// Configure server with self-signed certificate
+fn configure_server_insecure_with_config(
+    config: &QuicServerConfig,
+) -> (ServerConfig, CertificateDer<'static>) {
+    let (cert, key) = generate_self_signed_cert();
+
+    let mut server_config = ServerConfig::with_single_cert(vec![cert.clone()], key.into()).unwrap();
+
+    let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
+    transport_config.receive_window((1500u32 * 100).into());
+    transport_config.max_idle_timeout(Some(config.max_idle_timeout.try_into().unwrap()));
+    if let Some(keep_alive) = config.keep_alive_interval {
+        transport_config.keep_alive_interval(Some(keep_alive));
+    }
+
+    (server_config, cert)
+}
+
+/// Configure server with self-signed certificate (legacy function for backward compatibility)
+fn configure_server_insecure() -> (ServerConfig, CertificateDer<'static>) {
+    let default_config = QuicServerConfig::default();
+    configure_server_insecure_with_config(&default_config)
+}
+
+/// Configure server with PEM certificate and key
+fn configure_server_with_pem(
+    cert_pem: &str,
+    key_pem: &str,
+    config: &QuicServerConfig,
+) -> Result<(ServerConfig, CertificateDer<'static>), QuicError> {
+    // Parse private key from PEM string
+    let key_bytes = key_pem.as_bytes();
+    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(key_bytes))
+        .map_err(|e| QuicError::Config(format!("Failed to parse private key: {}", e)))?
+        .ok_or_else(|| QuicError::Config("No private key found in PEM data".to_string()))?;
+
+    // Parse certificate chain from PEM string
+    let cert_bytes = cert_pem.as_bytes();
+    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(cert_bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| QuicError::Config(format!("Failed to parse certificates: {}", e)))?;
+
+    if certs.is_empty() {
+        return Err(QuicError::Config(
+            "No certificates found in PEM data".to_string(),
+        ));
+    }
+
+    // Get the first certificate for return (client verification)
+    let first_cert = certs[0].clone();
+
+    // Create server crypto configuration
+    let server_crypto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| QuicError::Config(format!("TLS configuration error: {}", e)))?;
+
+    // Create QUIC server configuration
+    let quic_server_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
+        .map_err(|e| QuicError::Config(format!("QUIC configuration error: {}", e)))?;
+
+    let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
+
+    // Configure transport parameters
+    let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
+    transport_config.receive_window((1500u32 * 100).into());
+    transport_config.max_idle_timeout(Some(config.max_idle_timeout.try_into().unwrap()));
+    if let Some(keep_alive) = config.keep_alive_interval {
+        transport_config.keep_alive_interval(Some(keep_alive));
+    }
+
+    Ok((server_config, first_cert))
+}
+
+/// QUIC protocol adapter (generic support for client and server configurations)
+pub struct QuicAdapter<C> {
+    /// Session ID (using atomic type for event loop access)
+    session_id: Arc<std::sync::atomic::AtomicU64>,
+    config: C,
+    stats: AdapterStats,
+    connection_info: ConnectionInfo,
+    /// Send queue
+    send_queue: mpsc::Sender<Packet>,
+    /// Event sender
+    event_sender: broadcast::Sender<TransportEvent>,
+    /// Shutdown signal sender
+    shutdown_sender: mpsc::UnboundedSender<()>,
+    /// Event loop handle
+    event_loop_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl<C> QuicAdapter<C> {
+    pub async fn new_with_connection(
+        connection: QuinnConnection,
+        config: C,
+        event_sender: broadcast::Sender<TransportEvent>,
+        is_server: bool,
+    ) -> Result<Self, QuicError> {
+        let session_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        // Create connection info
+        let mut connection_info = ConnectionInfo::default();
+        connection_info.protocol = "quic".to_string();
+        connection_info.session_id =
+            SessionId(session_id.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Get address information
+        if let Some(local_addr) = connection.local_ip() {
+            connection_info.local_addr = format!("{}:0", local_addr)
+                .parse()
+                .unwrap_or(connection_info.local_addr);
+        }
+
+        // Create communication channels
+        let (send_queue_tx, send_queue_rx) = mpsc::channel(SEND_QUEUE_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
+
+        // Start event loop
+        let event_loop_handle = Self::start_event_loop(
+            connection,
+            session_id.clone(),
+            send_queue_rx,
+            shutdown_rx,
+            event_sender.clone(),
+            is_server,
+        )
+        .await;
+
+        Ok(Self {
+            session_id,
+            config,
+            stats: AdapterStats::new(),
+            connection_info,
+            send_queue: send_queue_tx,
+            event_sender,
+            shutdown_sender: shutdown_tx,
+            event_loop_handle: Some(event_loop_handle),
+        })
+    }
+
+    /// Get event stream receiver
+    ///
+    /// This allows clients to subscribe to events sent by QUIC adapter's internal event loop
+    pub fn subscribe_events(&self) -> broadcast::Receiver<TransportEvent> {
+        self.event_sender.subscribe()
+    }
+
+    /// Start event loop with single bidirectional stream multiplexing
+    ///
+    /// This is the optimized version that uses a single long-lived bidirectional stream
+    /// instead of creating a new stream per message. This approach:
+    /// - Eliminates stream creation overhead (no `open_uni()` per message)
+    /// - Reduces QUIC state machine overhead
+    /// - Achieves throughput comparable to TCP
+    ///
+    /// Frame format: [4-byte length (big-endian)] + [packet data]
+    ///
+    /// `is_server`: if true, use accept_bi() to wait for client stream; if false, use open_bi() to create stream
+    ///
+    /// This version uses separate tasks for reading and writing to avoid blocking issues
+    /// under high load where one direction could starve the other in a select! loop.
+    async fn start_event_loop(
+        connection: QuinnConnection,
+        session_id: Arc<std::sync::atomic::AtomicU64>,
+        mut send_queue: mpsc::Receiver<Packet>,
+        mut shutdown_signal: mpsc::UnboundedReceiver<()>,
+        event_sender: broadcast::Sender<TransportEvent>,
+        is_server: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let current_session_id =
+                SessionId(session_id.load(std::sync::atomic::Ordering::SeqCst));
+            tracing::debug!(
+                "[START] QUIC event loop started with single-stream multiplexing (session: {}, role: {})",
+                current_session_id,
+                if is_server { "server" } else { "client" }
+            );
+
+            // Get bidirectional stream based on role:
+            // - Server: accept_bi() to wait for client's stream
+            // - Client: open_bi() to create a new stream
+            let (send_stream, recv_stream) = if is_server {
+                match connection.accept_bi().await {
+                    Ok(streams) => streams,
+                    Err(e) => {
+                        tracing::error!(
+                            "[ERROR] Failed to accept bidirectional stream: {:?} (session: {})",
+                            e,
+                            current_session_id
+                        );
+                        let close_event = TransportEvent::ConnectionClosed {
+                            reason: crate::error::CloseReason::Error(format!(
+                                "Failed to accept stream: {:?}",
+                                e
+                            )),
+                        };
+                        let _ = event_sender.send(close_event);
+                        return;
+                    }
+                }
+            } else {
+                match connection.open_bi().await {
+                    Ok(streams) => streams,
+                    Err(e) => {
+                        tracing::error!(
+                            "[ERROR] Failed to open bidirectional stream: {:?} (session: {})",
+                            e,
+                            current_session_id
+                        );
+                        let close_event = TransportEvent::ConnectionClosed {
+                            reason: crate::error::CloseReason::Error(format!(
+                                "Failed to open stream: {:?}",
+                                e
+                            )),
+                        };
+                        let _ = event_sender.send(close_event);
+                        return;
+                    }
+                }
+            };
+
+            tracing::debug!(
+                "[STREAM] Bidirectional stream ready (session: {})",
+                current_session_id
+            );
+
+            // Use a shared shutdown flag for coordinating between read and write tasks
+            let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            // Spawn dedicated READ task
+            let read_session_id = session_id.clone();
+            let read_event_sender = event_sender.clone();
+            let read_shutdown_flag = shutdown_flag.clone();
+            let read_task = tokio::spawn(async move {
+                let mut recv_stream = recv_stream;
+                let mut header_buf = [0u8; 4];
+
+                loop {
+                    if read_shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let current_session_id =
+                        SessionId(read_session_id.load(std::sync::atomic::Ordering::SeqCst));
+
+                    // Read frame header
+                    match recv_stream.read_exact(&mut header_buf).await {
+                        Ok(_) => {
+                            let frame_len = u32::from_be_bytes(header_buf) as usize;
+
+                            // Sanity check
+                            if frame_len > 16 * 1024 * 1024 {
+                                tracing::error!(
+                                    "[ERROR] Frame too large: {} bytes (session: {})",
+                                    frame_len,
+                                    current_session_id
+                                );
+                                let close_event = TransportEvent::ConnectionClosed {
+                                    reason: crate::error::CloseReason::Error(
+                                        "Frame too large".to_string(),
+                                    ),
+                                };
+                                let _ = read_event_sender.send(close_event);
+                                break;
+                            }
+
+                            // Read frame payload
+                            let mut payload_buf = vec![0u8; frame_len];
+                            match recv_stream.read_exact(&mut payload_buf).await {
+                                Ok(_) => {
+                                    tracing::debug!(
+                                        "[RECV] QUIC received frame: {} bytes (session: {})",
+                                        frame_len,
+                                        current_session_id
+                                    );
+
+                                    let packet = if payload_buf.len() < 16 {
+                                        Packet::one_way(0, payload_buf)
+                                    } else {
+                                        match Packet::from_bytes(&payload_buf) {
+                                            Ok(packet) => packet,
+                                            Err(_) => Packet::one_way(0, payload_buf),
+                                        }
+                                    };
+
+                                    let event = TransportEvent::MessageReceived(packet);
+                                    if let Err(e) = read_event_sender.send(event) {
+                                        tracing::warn!(
+                                            "[RECV] Failed to send receive event: {:?}",
+                                            e
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "[CLOSE] Failed to read frame payload: {:?} (session: {})",
+                                        e,
+                                        current_session_id
+                                    );
+                                    let close_event = TransportEvent::ConnectionClosed {
+                                        reason: crate::error::CloseReason::Normal,
+                                    };
+                                    let _ = read_event_sender.send(close_event);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let current_session_id = SessionId(
+                                read_session_id.load(std::sync::atomic::Ordering::SeqCst),
+                            );
+                            tracing::debug!(
+                                "[CLOSE] Stream read ended: {:?} (session: {})",
+                                e,
+                                current_session_id
+                            );
+
+                            let close_event = TransportEvent::ConnectionClosed {
+                                reason: crate::error::CloseReason::Normal,
+                            };
+                            let _ = read_event_sender.send(close_event);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            // Spawn dedicated WRITE task with batching optimization
+            let write_session_id = session_id.clone();
+            let write_event_sender = event_sender.clone();
+            let write_shutdown_flag = shutdown_flag.clone();
+            let write_task = tokio::spawn(async move {
+                let mut send_stream = send_stream;
+
+                // Batch write optimization constants
+                const WRITE_BATCH_SIZE: usize = 32;
+
+                let pool = shared_memory_pool();
+                let mut batch = Vec::with_capacity(WRITE_BATCH_SIZE);
+                let mut write_buf = pool.get_buffer(BufferSize::Large);
+
+                loop {
+                    if write_shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = send_stream.finish();
+                        break;
+                    }
+
+                    batch.clear();
+
+                    // Batch receive: collect up to WRITE_BATCH_SIZE packets
+                    let count = send_queue.recv_many(&mut batch, WRITE_BATCH_SIZE).await;
+
+                    if count == 0 {
+                        // send_queue closed
+                        tracing::debug!("[CLOSE] Send queue closed");
+                        let _ = send_stream.finish();
+                        break;
+                    }
+
+                    let current_session_id =
+                        SessionId(write_session_id.load(std::sync::atomic::Ordering::SeqCst));
+
+                    // Batch serialize all packets into write buffer
+                    write_buf.clear();
+                    let mut packet_ids = Vec::with_capacity(count);
+
+                    for packet in batch.drain(..) {
+                        let packet_id = packet.header.message_id;
+                        packet_ids.push(packet_id);
+
+                        // Zero-copy serialization
+                        let data = packet.to_bytes();
+                        let frame_len = data.len() as u32;
+
+                        // Append header + payload to write buffer
+                        write_buf.extend_from_slice(&frame_len.to_be_bytes());
+                        write_buf.extend_from_slice(&data);
+                    }
+
+                    // Single write for entire batch
+                    if let Err(e) = send_stream.write_all(&write_buf).await {
+                        tracing::error!(
+                            "[ERROR] Failed to write batch: {:?} (session: {})",
+                            e,
+                            current_session_id
+                        );
+                        let close_event = TransportEvent::ConnectionClosed {
+                            reason: crate::error::CloseReason::Error(format!(
+                                "Write error: {:?}",
+                                e
+                            )),
+                        };
+                        let _ = write_event_sender.send(close_event);
+                        break;
+                    }
+
+                    tracing::debug!(
+                        "[SEND] QUIC batch sent: {} packets, {} bytes (session: {})",
+                        packet_ids.len(),
+                        write_buf.len(),
+                        current_session_id
+                    );
+
+                    // Send confirmation events for all packets in batch
+                    for packet_id in packet_ids {
+                        let event = TransportEvent::MessageSent { packet_id };
+                        if let Err(e) = write_event_sender.send(event) {
+                            tracing::warn!("[SEND] Failed to send sent event: {:?}", e);
+                        }
+                    }
+                }
+
+                write_buf.clear();
+                pool.return_buffer(write_buf, BufferSize::Large);
+            });
+
+            // Wait for shutdown signal or task completion
+            tokio::select! {
+                _ = shutdown_signal.recv() => {
+                    tracing::info!("[STOP] Received shutdown signal (session: {})", current_session_id);
+                    shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ = read_task => {
+                    tracing::debug!("[CLOSE] Read task ended (session: {})", current_session_id);
+                    shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ = write_task => {
+                    tracing::debug!("[CLOSE] Write task ended (session: {})", current_session_id);
+                    shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            tracing::debug!(
+                "[SUCCESS] QUIC event loop ended (session: {})",
+                current_session_id
+            );
+        })
+    }
+}
+
+// Client adapter implementation
+impl QuicAdapter<QuicClientConfig> {
+    /// Connect to QUIC server
+    pub async fn connect(addr: SocketAddr, config: QuicClientConfig) -> Result<Self, QuicError> {
+        tracing::debug!("[CONNECT] QUIC client connecting to: {}", addr);
+
+        // Create client configuration based on config
+        let client_config = configure_client_with_config(&config)?;
+        let mut endpoint = Endpoint::client(
+            config
+                .local_bind_address
+                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+        )?;
+        endpoint.set_default_client_config(client_config);
+
+        // Use configured server name or default
+        let server_name = config.server_name.as_deref().unwrap_or("localhost");
+
+        // Connect to server (using configured timeout)
+        let connecting = endpoint.connect(addr, server_name)?;
+        let connection = tokio::time::timeout(config.connect_timeout, connecting)
+            .await
+            .map_err(|_| {
+                QuicError::Config(format!(
+                    "Connection timeout after {:?}",
+                    config.connect_timeout
+                ))
+            })?
+            .map_err(QuicError::Connection)?;
+        tracing::debug!(
+            "[SUCCESS] QUIC client connected to: {} (server name: {}) timeout: {:?}",
+            addr,
+            server_name,
+            config.connect_timeout
+        );
+
+        Self::new_with_connection(connection, config, broadcast::channel(8192).0, false).await
+    }
+}
+
+#[async_trait]
+impl<C: Send + Sync + 'static> Connection for QuicAdapter<C> {
+    async fn send(&mut self, packet: Packet) -> Result<(), TransportError> {
+        self.send_queue
+            .send(packet)
+            .await
+            .map_err(|_| TransportError::connection_error("QUIC connection closed", false))?;
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        tracing::debug!("[CLOSE] Close QUIC connection");
+
+        if let Err(e) = self.shutdown_sender.send(()) {
+            tracing::warn!("Failed to send shutdown signal: {:?}", e);
+        }
+
+        if let Some(handle) = self.event_loop_handle.take() {
+            if let Err(e) = handle.await {
+                tracing::warn!("Failed to wait for event loop to end: {:?}", e);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn session_id(&self) -> SessionId {
+        SessionId(self.session_id.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn set_session_id(&mut self, session_id: SessionId) {
+        self.session_id
+            .store(session_id.0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn connection_info(&self) -> ConnectionInfo {
+        let mut info = ConnectionInfo::default();
+        info.protocol = "quic".to_string();
+        info.session_id = SessionId(self.session_id.load(std::sync::atomic::Ordering::SeqCst));
+        info
+    }
+
+    fn is_connected(&self) -> bool {
+        self.event_loop_handle.is_some()
+    }
+
+    async fn flush(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn event_stream(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<crate::event::TransportEvent>> {
+        Some(self.event_sender.subscribe())
+    }
+}
+
+// Server builder and related structures remain unchanged...
+pub(crate) struct QuicServerBuilder {
+    config: QuicServerConfig,
+    bind_address: Option<SocketAddr>,
+}
+
+impl QuicServerBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            config: QuicServerConfig::default(),
+            bind_address: None,
+        }
+    }
+
+    pub(crate) fn bind_address(mut self, addr: SocketAddr) -> Self {
+        self.bind_address = Some(addr);
+        self
+    }
+
+    pub(crate) fn config(mut self, config: QuicServerConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub(crate) async fn build(self) -> Result<QuicServer, QuicError> {
+        let bind_addr = self
+            .bind_address
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+
+        // Choose certificate mode based on configuration
+        let server_config = match (&self.config.cert_pem, &self.config.key_pem) {
+            (Some(cert_pem), Some(key_pem)) if !cert_pem.is_empty() && !key_pem.is_empty() => {
+                // Use provided PEM certificate and private key
+                tracing::debug!("[SECURITY] Starting QUIC server with provided PEM certificate");
+                let (server_config, _cert) =
+                    configure_server_with_pem(cert_pem, key_pem, &self.config)?;
+                server_config
+            }
+            _ => {
+                // Use self-signed certificate
+                tracing::debug!("[SECURITY] Starting QUIC server with self-signed certificate");
+                let (server_config, _cert) = configure_server_insecure_with_config(&self.config);
+                server_config
+            }
+        };
+
+        let endpoint = Endpoint::server(server_config, bind_addr)?;
+
+        tracing::debug!("[START] QUIC server started on: {}", endpoint.local_addr()?);
+
+        Ok(QuicServer {
+            config: self.config,
+            endpoint,
+        })
+    }
+}
+
+impl Default for QuicServerBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct QuicServer {
+    config: QuicServerConfig,
+    endpoint: Endpoint,
+}
+
+impl QuicServer {
+    pub(crate) fn builder() -> QuicServerBuilder {
+        QuicServerBuilder::new()
+    }
+
+    pub(crate) async fn accept(&mut self) -> Result<QuicAdapter<QuicServerConfig>, QuicError> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(QuicError::ConnectionClosed)?;
+        let connection = incoming.await?;
+
+        tracing::debug!(
+            "[SUCCESS] QUIC server accepted connection: {}",
+            connection.remote_address()
+        );
+
+        QuicAdapter::new_with_connection(
+            connection,
+            self.config.clone(),
+            broadcast::channel(8192).0,
+            true, // is_server = true
+        )
+        .await
+    }
+
+    pub(crate) fn local_addr(&self) -> Result<SocketAddr, QuicError> {
+        self.endpoint.local_addr().map_err(QuicError::Io)
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<(), QuicError> {
+        // Actively close endpoint to release UDP port quickly on shutdown.
+        self.endpoint.close(0u32.into(), b"server shutdown");
+
+        // Wait briefly for QUIC internals to drain; don't block shutdown forever.
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+
+        Ok(())
+    }
+}
+
+pub(crate) struct QuicClientBuilder {
+    config: QuicClientConfig,
+    target_address: Option<std::net::SocketAddr>,
+}
+
+impl QuicClientBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            config: QuicClientConfig::default(),
+            target_address: None,
+        }
+    }
+
+    pub(crate) fn target_address(mut self, addr: std::net::SocketAddr) -> Self {
+        self.target_address = Some(addr);
+        self
+    }
+
+    pub(crate) fn config(mut self, config: QuicClientConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub(crate) async fn connect(self) -> Result<QuicAdapter<QuicClientConfig>, QuicError> {
+        let addr = self
+            .target_address
+            .ok_or_else(|| QuicError::Config("Target address not set".to_string()))?;
+        QuicAdapter::connect(addr, self.config).await
+    }
+}
+
+impl Default for QuicClientBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
